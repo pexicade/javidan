@@ -21,6 +21,11 @@ class Storage:
     def update_download(self, entry: DownloadEntry) -> None:
         raise NotImplementedError
 
+    def update_progress(
+        self, entry_id: int, downloaded_bytes: int, chunks: List[ChunkInfo]
+    ) -> None:
+        raise NotImplementedError
+
     def delete_download(self, entry_id: int) -> None:
         raise NotImplementedError
 
@@ -200,6 +205,26 @@ class SQLiteStorage(Storage):
                         ch.end,
                         ch.downloaded,
                         1 if ch.completed else 0,
+                    ),
+                )
+
+    def update_progress(
+        self, entry_id: int, downloaded_bytes: int, chunks: List[ChunkInfo]
+    ) -> None:
+        """Persist in-flight progress without rewriting the whole download record."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE downloads SET downloaded_bytes=? WHERE id=?",
+                (downloaded_bytes, entry_id),
+            )
+            for chunk in chunks:
+                conn.execute(
+                    "UPDATE chunks SET downloaded=?, completed=? WHERE download_id=? AND idx=?",
+                    (
+                        chunk.downloaded,
+                        1 if chunk.completed else 0,
+                        entry_id,
+                        chunk.index,
                     ),
                 )
 
