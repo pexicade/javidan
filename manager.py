@@ -1,6 +1,7 @@
 import asyncio
 import shutil
 import inspect
+import time
 from pathlib import Path
 from typing import Callable, Literal
 import traceback
@@ -21,6 +22,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 logger = logging.getLogger("download_manager")
 
+PROGRESS_PERSIST_INTERVAL_SECONDS = 1.0
+
 
 class DownloadManager:
     def __init__(
@@ -36,6 +39,7 @@ class DownloadManager:
         self.active_entries: dict[int, DownloadEntry] = {}
         self.pause_events: dict[int, asyncio.Event] = {}
         self.progress_callbacks: dict[int, Callable] = {}
+        self._last_progress_persist: dict[int, float] = {}
 
     def refresh_settings(self, settings: Settings):
         """Called when settings change — reloads default proxy."""
@@ -79,6 +83,7 @@ class DownloadManager:
         def inner(*args):
             self.active_tasks.pop(id, None)
             self.active_entries.pop(id, None)
+            self._last_progress_persist.pop(id, None)
 
         return inner
 
@@ -98,6 +103,26 @@ class DownloadManager:
         pause_event = self.pause_events.get(entry_id)
         if pause_event is not None:
             await pause_event.wait()
+
+    def _progress_persist_due(self, entry_id: int) -> bool:
+        last_persist = self._last_progress_persist.get(entry_id, 0.0)
+        return (time.monotonic() - last_persist) >= PROGRESS_PERSIST_INTERVAL_SECONDS
+
+    async def _persist_progress(self, entry: DownloadEntry, force: bool = False) -> None:
+        """Write in-flight progress to SQLite without a full entry rewrite."""
+        if entry.id is None:
+            return
+        if not force and not self._progress_persist_due(entry.id):
+            return
+
+        self._recalculate_downloaded_bytes(entry)
+        await asyncio.to_thread(
+            self.storage.update_progress,
+            entry.id,
+            entry.downloaded_bytes,
+            entry.chunks,
+        )
+        self._last_progress_persist[entry.id] = time.monotonic()
 
     async def start_download(
         self, entry: DownloadEntry, one_off_proxy: str | None = None
@@ -140,6 +165,7 @@ class DownloadManager:
                 entry = next((e for e in entries if e.id == entry_id), None)
             if entry:
                 self._recalculate_downloaded_bytes(entry)
+                await self._persist_progress(entry, force=True)
                 entry.status = DownloadStatus.PAUSED
                 await self._update_entry(entry)
                 await self._emit_progress_update(entry)
@@ -242,6 +268,7 @@ class DownloadManager:
                                 chunk.downloaded = downloaded
                                 self._recalculate_downloaded_bytes(entry)
                                 await self._emit_progress_update(entry)
+                                await self._persist_progress(entry)
                             except Exception as e:
                                 await self._append_log(
                                     entry.id, f"Progress callback error: {e}"
@@ -268,6 +295,7 @@ class DownloadManager:
                             chunk.downloaded = chunk.length()
                             self._recalculate_downloaded_bytes(entry)
                             await self._emit_progress_update(entry)
+                            await self._persist_progress(entry, force=True)
                         return success
                 except Exception as e:
                     await self._append_log(
