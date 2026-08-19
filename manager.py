@@ -484,3 +484,37 @@ class DownloadManager:
     def unregister_progress_callback(self, entry_id: int):
         self.progress_callbacks.pop(entry_id, None)
 
+    async def wait_until_finished(self, entry_id: int) -> None:
+        """Block until a download reaches completed or failed."""
+        while True:
+            task = self.active_tasks.get(entry_id)
+            if task is not None:
+                try:
+                    await task
+                except Exception:
+                    logger.error(
+                        f"Download task failed for entry {entry_id}", exc_info=True
+                    )
+
+            entries = await asyncio.to_thread(self.storage.get_all_downloads)
+            entry = next((e for e in entries if e.id == entry_id), None)
+            if entry is None:
+                return
+            if entry.status in (DownloadStatus.COMPLETED, DownloadStatus.FAILED):
+                return
+            await asyncio.sleep(0.25)
+
+    async def run_sequential_queue(
+        self,
+        entries: list[DownloadEntry],
+        one_off_proxy: str | None = None,
+        on_progress: Callable | None = None,
+    ) -> None:
+        """Download entries one at a time (concurrency = 1)."""
+        for entry in entries:
+            if on_progress and entry.id is not None:
+                self.register_progress_callback(entry.id, on_progress)
+            await self.start_download(entry, one_off_proxy=one_off_proxy)
+            if entry.id is not None:
+                await self.wait_until_finished(entry.id)
+

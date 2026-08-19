@@ -9,11 +9,13 @@ from .proxy_prompt_modal import ProxyPromptModal
 from .confirm_delete_modal import ConfirmDeleteModal
 from .settings_screen import SettingsScreen
 from .add_download_screen import AddDownloadScreen
+from .bulk_download_screen import BulkDownloadScreen
 from .main_screen import MainScreen
 
 __all__ = [
     "MainScreen",
     "AddDownloadScreen",
+    "BulkDownloadScreen",
     "SettingsScreen",
     "DetailScreen",
     "ProxyChoiceModal",

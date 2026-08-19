@@ -15,7 +15,7 @@ class DownloadManagerApp(App):
     CSS = """
     Screen { background: $surface; }
     DownloadTable { height: 1fr; }
-    #add_dialog, #settings_dialog, #detail_dialog {
+    #add_dialog, #bulk_dialog, #settings_dialog, #detail_dialog {
         padding: 1;
         border: solid $primary;
         background: $surface;

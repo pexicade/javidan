@@ -8,6 +8,7 @@ import aiofiles
 from models import DownloadEntry, DownloadStatus
 from screens import (
     AddDownloadScreen,
+    BulkDownloadScreen,
     DetailScreen,
     ProxyChoiceModal,
     ConfirmDeleteModal,
@@ -24,6 +25,7 @@ class DownloadTable(DataTable):
 class MainScreen(Screen):
     BINDINGS = [
         ("a", "add_download", "Add Download"),
+        ("b", "bulk_download", "Bulk Download"),
         ("d", "delete_entry", "Delete Entry"),
         ("p", "pause_download", "Pause Download"),
         ("r", "resume_failed", "Resume Failed"),
@@ -169,6 +171,10 @@ class MainScreen(Screen):
     async def action_add_download(self):
         add_screen = AddDownloadScreen(on_progress=self._make_progress_callback())
         await self.app.push_screen(add_screen)  # type: ignore
+
+    async def action_bulk_download(self):
+        bulk_screen = BulkDownloadScreen(on_progress=self._make_progress_callback())
+        await self.app.push_screen(bulk_screen)  # type: ignore
 
     async def action_delete_entry(self):
         row = self.table.cursor_row
