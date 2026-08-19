@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from textual.screen import Screen
 from textual.widgets import DataTable, Header, Footer
 from textual import events
@@ -54,13 +55,20 @@ class MainScreen(Screen):
         async def callback(entry: DownloadEntry):
             # Schedule update, don't update immediately
             await self.write(f"callback {entry.id = }")
-            self._pending_updates[entry.id] = entry
+            self._pending_updates[entry.id] = self._snapshot_entry(entry)
             await self.write(f"{self._update_task = }")
             if self._update_task is None or self._update_task.done():
                 await self.write("None or done")
                 self._update_task = asyncio.create_task(self._throttled_update())
 
         return callback
+
+    def _snapshot_entry(self, entry: DownloadEntry) -> DownloadEntry:
+        return replace(
+            entry,
+            chunks=list(entry.chunks),
+            log_entries=list(entry.log_entries),
+        )
 
     async def _throttled_update(self):
         """Update rows at most every 0.5 seconds (2 FPS)."""
@@ -194,9 +202,10 @@ class MainScreen(Screen):
         entry = next((e for e in entries if e.id == entry_id), None)
         if entry and entry.status in (DownloadStatus.RUNNING, DownloadStatus.PENDING):
             await self.app.download_manager.pause_download(entry_id)  # type: ignore
-            entry.status = DownloadStatus.PAUSED
-            await asyncio.to_thread(self.app.storage.update_download, entry)  # type: ignore
-            await self._update_row(entry)
+            refreshed_entries = await asyncio.to_thread(self.app.storage.get_all_downloads)  # type: ignore
+            refreshed_entry = next((e for e in refreshed_entries if e.id == entry_id), None)
+            if refreshed_entry:
+                await self._update_row(refreshed_entry)
 
     async def action_resume_failed(self):
         row = self.table.cursor_row
@@ -216,7 +225,7 @@ class MainScreen(Screen):
                 )
             else:
                 await self.app.download_manager.resume_download(  # type: ignore
-                    entry_id, proxy_override=proxy, callback=callback
+                    entry_id, one_off_proxy=proxy, callback=callback
                 )
 
         await self.app.push_screen(ProxyChoiceModal(entry.filename, on_proxy_selected))  # type: ignore

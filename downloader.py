@@ -3,6 +3,7 @@ import asyncio
 import logging
 import httpx
 import time
+import aiofiles
 
 logger = logging.getLogger("download_manager")
 
@@ -20,6 +21,7 @@ class ChunkDownloader:
         dest_path: str,
         chunk_index: int,
         progress_callback=None,
+        wait_if_paused=None,
     ) -> bool:
         """Download a byte range, write to a temporary file, return success."""
         headers = {"Range": f"bytes={start}-{end if end != -1 else ''}"}
@@ -33,14 +35,17 @@ class ChunkDownloader:
             try:
                 async with self.client.stream("GET", url, headers=headers) as resp:
                     resp.raise_for_status()
-                    with open(temp_path, "wb") as f:
+                    async with aiofiles.open(temp_path, "wb") as f:
                         downloaded = 0
                         async for chunk in resp.aiter_bytes(chunk_size=8192):
-                            f.write(chunk)
+                            if wait_if_paused is not None:
+                                await wait_if_paused()
+                            await f.write(chunk)
+                            await f.flush()
                             downloaded += len(chunk)
                             if progress_callback is not None:
                                 now = time.time()
-                                # Only update every 0.2 seconds or every 10MB
+                                # Only update every 0.4 seconds or every 10MB
                                 if (
                                     now - last_update >= 0.4
                                     # or downloaded - last_downloaded >= 1024 * 1024 * 10
@@ -48,6 +53,8 @@ class ChunkDownloader:
                                     last_update = now
                                     # last_downloaded = downloaded
                                     await progress_callback(chunk_index, downloaded)
+                        if progress_callback is not None:
+                            await progress_callback(chunk_index, downloaded)
                 return True
             except Exception as e:
                 logger.warning(f"Chunk {chunk_index} attempt {attempt} failed: {e}")

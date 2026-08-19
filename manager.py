@@ -14,6 +14,7 @@ from models import DownloadEntry, DownloadStatus, ChunkInfo
 from storage import SQLiteStorage, Settings
 from downloader import ChunkDownloader
 from consts import USER_AGENTS
+from proxy_utils import normalize_proxy_url
 
 # Silence httpx logs (they break the TUI)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -23,15 +24,37 @@ logger = logging.getLogger("download_manager")
 
 class DownloadManager:
     def __init__(
-        self, storage: SQLiteStorage, settings: Settings, http_client: httpx.AsyncClient
+        self, storage: SQLiteStorage, settings: Settings, http_client: httpx.AsyncClient | None = None, session_proxy: str | None = None
     ):
         self.storage = storage
         self.settings = settings
-        self.client = http_client
+        self.base_client = http_client
+        self.session_proxy: str | None = session_proxy
+        self.default_proxy: str | None = None
+        self._resolve_default_proxy()
         self.active_tasks: dict[int, asyncio.Task] = {}
+        self.active_entries: dict[int, DownloadEntry] = {}
         self.pause_events: dict[int, asyncio.Event] = {}
         self.progress_callbacks: dict[int, Callable] = {}
-        self.has_printed = False
+
+    def refresh_settings(self, settings: Settings):
+        """Called when settings change — reloads default proxy."""
+        self.settings = settings
+        self._resolve_default_proxy()
+
+    def _resolve_default_proxy(self) -> None:
+        if self.settings.get("proxy_default_enabled"):
+            self.default_proxy = normalize_proxy_url(self.settings.get("proxy_default_url"))
+        else:
+            self.default_proxy = None
+
+    def get_active_proxy(self, one_off: str | None = None) -> str | None:
+        """Return proxy URL according to priority: one-off > session > default > None."""
+        if one_off:
+            return normalize_proxy_url(one_off)
+        if self.session_proxy:
+            return self.session_proxy
+        return self.default_proxy
 
     async def _append_log(
         self,
@@ -55,11 +78,29 @@ class DownloadManager:
     def _done_callback(self, id: int):
         def inner(*args):
             self.active_tasks.pop(id, None)
+            self.active_entries.pop(id, None)
 
         return inner
 
+    def _recalculate_downloaded_bytes(self, entry: DownloadEntry) -> None:
+        entry.downloaded_bytes = sum(chunk.downloaded for chunk in entry.chunks)
+
+    async def _emit_progress_update(self, entry: DownloadEntry) -> None:
+        callback = self.progress_callbacks.get(entry.id)
+        if callback is None:
+            return
+        if inspect.iscoroutinefunction(callback):
+            await callback(entry)
+        else:
+            callback(entry)
+
+    async def _wait_if_paused(self, entry_id: int) -> None:
+        pause_event = self.pause_events.get(entry_id)
+        if pause_event is not None:
+            await pause_event.wait()
+
     async def start_download(
-        self, entry: DownloadEntry, proxy_override: str | None = None
+        self, entry: DownloadEntry, one_off_proxy: str | None = None
     ) -> None:
         if entry.id is None:
             logger.error("Cannot start download without a valid ID (not saved yet)")
@@ -67,17 +108,15 @@ class DownloadManager:
         if entry.id in self.active_tasks:
             return
 
-        # Create a custom client if proxy_override is provided, otherwise use the main client
-        if proxy_override:
-            client = httpx.AsyncClient(
-                proxy=proxy_override, timeout=30.0, follow_redirects=True
-            )
-        else:
-            client = self.client
+        active_proxy = self.get_active_proxy(one_off_proxy)
+        client = httpx.AsyncClient(
+            proxy=active_proxy, timeout=30.0, follow_redirects=True
+        )
 
         await self._append_log(entry.id, "starting download")
 
         try:
+            self.active_entries[entry.id] = entry
             self.pause_events[entry.id] = asyncio.Event()
             self.pause_events[entry.id].set()
             task = asyncio.create_task(self._run_download(entry, client))
@@ -85,8 +124,7 @@ class DownloadManager:
             self.active_tasks[entry.id] = task
             callback = self._done_callback(entry.id)
             task.add_done_callback(callback)
-            # Schedule client cleanup when done (only for custom client)
-            if proxy_override:
+            if one_off_proxy or active_proxy != self.default_proxy:
                 task.add_done_callback(lambda _: asyncio.create_task(client.aclose()))
         except Exception:
             logger.error("Unexpected error in start_download: ", exc_info=True)
@@ -96,34 +134,30 @@ class DownloadManager:
         if entry_id in self.pause_events:
             self.pause_events[entry_id].clear()
             await self._append_log(entry_id, "Download paused by user")
-            entries = await asyncio.to_thread(self.storage.get_all_downloads)
-            entry = next((e for e in entries if e.id == entry_id), None)
+            entry = self.active_entries.get(entry_id)
+            if entry is None:
+                entries = await asyncio.to_thread(self.storage.get_all_downloads)
+                entry = next((e for e in entries if e.id == entry_id), None)
             if entry:
+                self._recalculate_downloaded_bytes(entry)
                 entry.status = DownloadStatus.PAUSED
                 await self._update_entry(entry)
+                await self._emit_progress_update(entry)
 
     async def resume_download(
-        self, entry_id: int, proxy_override: str | None = None, callback=None
+        self, entry_id: int, one_off_proxy: str | None = None, callback=None
     ) -> None:
-
-        async def update(
-            entry: DownloadEntry, kind: Literal["failed", "paused"], proxy_override=None
+        async def _update_pause(
+            entry: DownloadEntry, callback=None
         ):
             entry.status = DownloadStatus.PENDING
             if callback:
                 self.register_progress_callback(entry.id, callback)
             await self._update_entry(entry)
-            if kind == "paused":
-                await self.start_download(entry, proxy_override)
-            elif kind == "failed":
-                await self.resume_failed(entry.id, proxy_override, entry)
-            else:
-                raise ValueError(f"Wrong 'kind': {kind} for update in resume_download")
+            await self.start_download(entry, one_off_proxy)
 
-        """Resume a paused or failed download."""
-        logger.info(f"resuming {entry_id = }, {proxy_override = }")
+        logger.info(f"resuming {entry_id = }, {one_off_proxy = }")
         if entry_id in self.active_tasks and entry_id in self.pause_events:
-            # It's already running but paused – just clear the event
             self.pause_events[entry_id].set()
             await self._append_log(entry_id, "Download resumed")
             entries = await asyncio.to_thread(self.storage.get_all_downloads)
@@ -134,26 +168,21 @@ class DownloadManager:
                 entry.status = DownloadStatus.RUNNING
                 await self._update_entry(entry)
         else:
-            # Not running – reload and start fresh
             entries = await asyncio.to_thread(self.storage.get_all_downloads)
             entry = next((e for e in entries if e.id == entry_id), None)
             logger.info(f"Found entry: {entry = }")
 
             if entry:
                 if entry.status == DownloadStatus.PAUSED:
-                    await update(entry, "paused", proxy_override)
-                    # entry.status = DownloadStatus.PENDING
-                    # await self._update_entry(entry)
-                    # await self.start_download(entry, proxy_override)
+                    await _update_pause(entry, callback)
                 elif entry.status == DownloadStatus.FAILED:
-                    await update(entry, "failed", proxy_override)
-                    # entry.status = DownloadStatus.PENDING
-                    # await self._update_entry(entry)
-                    # await self.resume_failed(entry.id, proxy_override, entry)
+                    entry.status = DownloadStatus.PENDING
+                    await self._update_entry(entry)
+                    await self.resume_failed(entry_id, one_off_proxy, entry)
                 else:
                     await self._append_log(
                         entry_id,
-                        f"Tried to resume the download but the status is neither paused not failed, actual status is {entry.status}",
+                        f"Tried to resume the download but the status is neither paused nor failed, actual status is {entry.status}",
                     )
 
     async def _run_download(
@@ -181,33 +210,26 @@ class DownloadManager:
                     f"File size: {entry.total_size} bytes, chunks: {len(entry.chunks)}",
                 )
             await self._append_log(entry.id, f"{entry.total_size = }")
+            self.active_entries[entry.id] = entry
             entry.status = DownloadStatus.RUNNING
             await self._update_entry(entry)
-            if entry.id in self.progress_callbacks:
-                callback = self.progress_callbacks[entry.id]
-                if inspect.iscoroutinefunction(callback):
-                    asyncio.create_task(callback(entry))
-                else:
-                    callback(entry)
+            await self._emit_progress_update(entry)
 
             max_conn = self.settings.get("max_connections", 4)
             max_conn = int(max_conn) if max_conn is not None else 4
             semaphore = asyncio.Semaphore(max_conn)
-            await self._append_log(entry.id, f"just before download_one, {max_conn}")
 
             async def download_one(chunk: ChunkInfo):
-                await self._append_log(entry.id, "download one")
+                await self._append_log(
+                    entry.id,
+                    f"Starting chunk {chunk.index} (range {chunk.start}-{chunk.end})",
+                )
                 try:
                     async with semaphore:
                         if chunk.completed:
                             return True
                         # Check pause signal before starting
-                        if entry.id in self.pause_events:
-                            await self._append_log(
-                                entry.id,
-                                f"entry is in pause events: {self.pause_events}",
-                            )
-                            await self.pause_events[entry.id].wait()
+                        await self._wait_if_paused(entry.id)
 
                         temp_dir = Path(entry.dest_folder) / f".dm_{entry.id}"
                         temp_dir.mkdir(parents=True, exist_ok=True)
@@ -218,27 +240,8 @@ class DownloadManager:
                         async def progress_cb(idx, downloaded):
                             try:
                                 chunk.downloaded = downloaded
-                                entry.downloaded_bytes = sum(
-                                    c.downloaded for c in entry.chunks if c.completed
-                                )
-
-                                if entry.id in self.progress_callbacks:
-                                    if not self.has_printed:
-                                        print(
-                                            f"Entry id {entry.id} is progreess_callbacks"
-                                        )
-                                        self.has_printed = True
-                                    callback = self.progress_callbacks[entry.id]
-                                    if inspect.iscoroutinefunction(callback):
-                                        asyncio.create_task(callback(entry))
-                                    else:
-                                        callback(entry)
-                                else:
-                                    if not self.has_printed:
-                                        print(
-                                            f"Entry id {entry.id} is NOT progreess_callbacks"
-                                        )
-                                        self.has_printed = True
+                                self._recalculate_downloaded_bytes(entry)
+                                await self._emit_progress_update(entry)
                             except Exception as e:
                                 await self._append_log(
                                     entry.id, f"Progress callback error: {e}"
@@ -258,13 +261,13 @@ class DownloadManager:
                             chunk_file,
                             chunk.index,
                             progress_callback=progress_cb,
+                            wait_if_paused=lambda: self._wait_if_paused(entry.id),
                         )
                         if success:
                             chunk.completed = True
                             chunk.downloaded = chunk.length()
-                            entry.downloaded_bytes = sum(
-                                c.downloaded for c in entry.chunks if c.completed
-                            )
+                            self._recalculate_downloaded_bytes(entry)
+                            await self._emit_progress_update(entry)
                         return success
                 except Exception as e:
                     await self._append_log(
@@ -292,9 +295,11 @@ class DownloadManager:
                 shutil.rmtree(
                     Path(entry.dest_folder) / f".dm_{entry.id}", ignore_errors=True
                 )
+                self._recalculate_downloaded_bytes(entry)
                 entry.status = DownloadStatus.COMPLETED
                 logger.info(f"Download completed: {entry.filename}")
                 await self._append_log(entry.id, "Download completed successfully")
+                await self._emit_progress_update(entry)
                 if self.settings.get("enable_notifications", True):
                     try:
                         from winotify import Notification
@@ -347,6 +352,7 @@ class DownloadManager:
             entry.error_message = exc
         finally:
             logger.info(f"finally called in _run_download: {entry.id = }")
+            self._recalculate_downloaded_bytes(entry)
             await self._update_entry(entry)
 
     async def _init_chunks(self, entry: DownloadEntry):
@@ -390,10 +396,10 @@ class DownloadManager:
     async def resume_failed(
         self,
         entry_id: int,
-        proxy_override: str | None = None,
+        one_off_proxy: str | None = None,
         entry: DownloadEntry | None = None,
     ) -> None:
-        logger.info(f"resume_failed  {entry_id = }, {proxy_override = }, {entry = }")
+        logger.info(f"resume_failed  {entry_id = }, {one_off_proxy = }, {entry = }")
         if not entry:
             entries = await asyncio.to_thread(self.storage.get_all_downloads)  # type: ignore
             entry = next((e for e in entries if e.id == entry_id), None)
@@ -427,7 +433,7 @@ class DownloadManager:
 
             entry.status = DownloadStatus.PENDING
             await self._update_entry(entry)
-            await self.start_download(entry, proxy_override)
+            await self.start_download(entry, one_off_proxy)
 
     async def delete_download_completely(self, entry_id: int, delete_file: bool = True):
         entries = await asyncio.to_thread(self.storage.get_all_downloads)  # type: ignore
@@ -449,3 +455,4 @@ class DownloadManager:
 
     def unregister_progress_callback(self, entry_id: int):
         self.progress_callbacks.pop(entry_id, None)
+

@@ -2,6 +2,7 @@ import os
 import asyncio
 from pathlib import Path
 import subprocess
+from urllib.parse import unquote
 
 from textual.screen import ModalScreen
 from textual.containers import Container, Horizontal
@@ -13,6 +14,44 @@ from screens import UrlExistsModal, FileExistsModal, RenameModal
 import logging
 
 logger = logging.getLogger("download_manager")
+
+
+def decode_url_filename(filename: str) -> str:
+    """
+    Decode a URL-encoded filename.
+
+    Example:
+        >>> decode_url_filename("hello%20world.txt")
+        'hello world.txt'
+    """
+    return unquote(filename)
+
+
+def ensure_extension(name: str, url: str) -> str:
+    """
+    Append a file extension from the URL to the given name if the name has no extension.
+
+    The extension is extracted from the last segment of the URL's path (after decoding).
+    If the name already contains an extension (e.g., '.txt'), it is returned unchanged.
+
+    Example:
+        >>> ensure_extension("myfile", "https://example.com/archive/document.pdf")
+        'myfile.pdf'
+        >>> ensure_extension("myfile.txt", "https://example.com/archive/document.pdf")
+        'myfile.txt'
+    """
+    # If name already has an extension, return it as is
+    if os.path.splitext(name)[1]:
+        return name
+
+    # Extract basename from URL (ignore query parameters)
+    basename = url.split("/")[-1].split("?")[0]
+    # Decode the basename to handle any percent‑encoded characters
+    decoded_basename = unquote(basename)
+    # Get the extension including the leading dot (e.g., '.pdf')
+    ext = os.path.splitext(decoded_basename)[1]
+
+    return name + ext if ext else name
 
 
 class AddDownloadScreen(ModalScreen):
@@ -92,8 +131,14 @@ class AddDownloadScreen(ModalScreen):
             Path.home() / "Downloads"
         )
         fname = self.query_one("#fname", Input).value.strip()
+
         if not fname:
-            fname = url.split("/")[-1].split("?")[0] or "download"
+            # No user name: derive from URL, then decode it
+            derived = url.split("/")[-1].split("?")[0] or "untitled"
+            fname = decode_url_filename(derived)
+        else:
+            # User provided a name: add extension from URL if missing
+            fname = ensure_extension(fname, url)
 
         proxy = self.query_one("#proxy", Input).value.strip() or None
 
@@ -137,7 +182,7 @@ class AddDownloadScreen(ModalScreen):
                 entry.id, self.on_progress
             )
 
-        await self.app.download_manager.start_download(entry, proxy_override=proxy)
+        await self.app.download_manager.start_download(entry, one_off_proxy=proxy)
 
         self.dismiss()
         await self.app.refresh_downloads()
@@ -213,3 +258,4 @@ class AddDownloadScreen(ModalScreen):
             new_name = f"{name} ({counter}){ext}"
             counter += 1
         return new_name
+

@@ -257,8 +257,8 @@ class Settings:
             "max_connections": 4,
             "default_download_dir": str(Path.home() / "Downloads"),
             "retry_count": 3,
-            "use_proxy": False,
-            "proxy_url": None,
+            "proxy_default_enabled": False,
+            "proxy_default_url": None,
             "enable_notifications": True,
         }
 
